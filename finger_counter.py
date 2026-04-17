@@ -1,6 +1,24 @@
 import cv2
 import mediapipe as mp
 import time
+import math
+import numpy as np
+from ctypes import cast, POINTER
+from comtypes import CLSCTX_ALL
+from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+
+# Audio Setup
+try:
+    devices = AudioUtilities.GetSpeakers()
+    interface = devices.Activate(
+        IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+    audio_volume = cast(interface, POINTER(IAudioEndpointVolume))
+    volRange = audio_volume.GetVolumeRange()
+    minVol = volRange[0]
+    maxVol = volRange[1]
+except Exception as e:
+    audio_volume = None
+    minVol, maxVol = -65.0, 0.0
 
 # --- Configuration & Theme ---
 # UI Colors (BGR Format)
@@ -10,11 +28,13 @@ COLOR_ACCENT = (0, 255, 127)      # Spring Green
 COLOR_BG = (20, 20, 20)           # Dark charcoal
 COLOR_WARN = (0, 100, 255)        # Orange/Red
 
-# Calculator States
+# Application & Calculator States
+STATE_MENU = "MENU"
 STATE_IDLE = "IDLE"     
 STATE_NUM1 = "NUM1"     
 STATE_NUM2 = "NUM2"     
 STATE_RESULT = "RESULT" 
+STATE_VOLUME = "VOLUME"
 
 # --- Helper Functions for UI ---
 def draw_transparent_rect(img, x1, y1, x2, y2, color, alpha=0.6):
@@ -77,7 +97,7 @@ def get_operation_trigger(fingers):
     t, i, m, r, p = fingers["thumb"], fingers["index"], fingers["middle"], fingers["ring"], fingers["pinky"]
     
     if t and not (i or m or r or p): return "+"             # Thumb only
-    if t and i and not (m or r or p): return "-"            # Thumb + Index
+    if i and not (t or m or r or p): return "-"             # Index only
     if i and m and not (t or r or p): return "*"            # Index + Middle
     if p and not (t or i or m or r): return "/"             # Pinky only
     return None
@@ -92,8 +112,8 @@ def main():
     hands = mp.solutions.hands.Hands(min_detection_confidence=0.8, max_num_hands=2)
     mp_draw = mp.solutions.drawing_utils
 
-    # Calculator State
-    state = STATE_IDLE
+    # App State
+    state = STATE_MENU
     current_op = None 
     val1 = 0
     val2 = 0
@@ -170,8 +190,53 @@ def main():
         # Check if the screen is clear of hands or fingers are folded (fist)
         hands_are_clear = (results.multi_hand_landmarks is None or current_combined_value == 0)
 
+        # STATE: Menu - Choosing the app mode
+        if state == STATE_MENU:
+            status_msg = "Select Mode"
+            instruction_msg = "Hold Pinch: T+Index=Vol | T+Middle=Calci"
+            
+            if results.multi_hand_landmarks:
+                hand_lms = results.multi_hand_landmarks[0]
+                
+                # Check Thumb (4), Index (8), Middle (12) distances
+                x_t, y_t = int(hand_lms.landmark[4].x * w), int(hand_lms.landmark[4].y * h)
+                x_i, y_i = int(hand_lms.landmark[8].x * w), int(hand_lms.landmark[8].y * h)
+                x_m, y_m = int(hand_lms.landmark[12].x * w), int(hand_lms.landmark[12].y * h)
+                
+                d_ti = math.hypot(x_i - x_t, y_i - y_t)
+                d_tm = math.hypot(x_m - x_t, y_m - y_t)
+                
+                # Determine pinch choice
+                PINCH_THRESHOLD = 40
+                selected_mode = None
+                
+                if d_ti < PINCH_THRESHOLD and d_tm >= PINCH_THRESHOLD:
+                    selected_mode = "VOL"
+                    cv2.line(img, (x_t, y_t), (x_i, y_i), COLOR_WARN, 3)
+                elif d_tm < PINCH_THRESHOLD and d_ti >= PINCH_THRESHOLD:
+                    selected_mode = "CALCI"
+                    cv2.line(img, (x_t, y_t), (x_m, y_m), COLOR_ACCENT, 3)
+                
+                if selected_mode:
+                    if timer_start == 0: timer_start = time.time()
+                    elapsed = time.time() - timer_start
+                    
+                    draw_progress_arc(img, (x_t, y_t - 50), 20, min(1.0, elapsed/3.0), COLOR_PRIMARY, 4)
+                    
+                    if elapsed >= 3.0:
+                        if selected_mode == "VOL":
+                            state = STATE_VOLUME
+                        elif selected_mode == "CALCI":
+                            state = STATE_IDLE
+                        timer_start = 0
+                        is_waiting_for_hands_to_clear = True
+                else:
+                    timer_start = 0
+            else:
+                timer_start = 0
+
         # STATE: Idle - Waiting for the user to make an operation gesture
-        if state == STATE_IDLE:
+        elif state == STATE_IDLE:
             # Handle starting a calculation if an operation gesture is detected
             if detected_op:
                 current_op = detected_op
@@ -185,7 +250,7 @@ def main():
             # Update UI text for Idle State
             if history_val != 0:
                 status_msg = f"Mem: {history_val} | Select Op"
-                instruction_msg = "+ (Thumb) | - (T+I) | * (I+M) | / (Pinky)"
+                instruction_msg = "+ (Thumb) | - (Index) | * (I+M) | / (Pinky)"
                 
                 # To clear history, show empty hands for 2 seconds
                 if hands_are_clear:
@@ -198,7 +263,7 @@ def main():
                     timer_start = 0
             else:
                 status_msg = "Awaiting Operation"
-                instruction_msg = "+ (Thumb) | - (T+I) | * (I+M) | / (Pinky)"
+                instruction_msg = "+ (Thumb) | - (Index) | * (I+M) | / (Pinky)"
 
         # STATE: Num1 - Waiting for the first digit
         elif state == STATE_NUM1:
@@ -285,6 +350,46 @@ def main():
                     val1 = val2 = 0
                     state, current_op, timer_start = STATE_IDLE, None, 0
             else: 
+                timer_start = 0
+
+        # STATE: Volume - Adjusting system volume
+        elif state == STATE_VOLUME:
+            status_msg = "Volume Control"
+            instruction_msg = "Pinch to adjust. Close hand to exit."
+            
+            if results.multi_hand_landmarks:
+                hand_lms = results.multi_hand_landmarks[0]
+                
+                x1, y1 = int(hand_lms.landmark[4].x * w), int(hand_lms.landmark[4].y * h)
+                x2, y2 = int(hand_lms.landmark[8].x * w), int(hand_lms.landmark[8].y * h)
+                
+                cv2.line(img, (x1, y1), (x2, y2), COLOR_ACCENT, 3)
+                cv2.circle(img, (x1, y1), 8, COLOR_WARN, cv2.FILLED)
+                cv2.circle(img, (x2, y2), 8, COLOR_WARN, cv2.FILLED)
+                cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                cv2.circle(img, (cx, cy), 8, COLOR_ACCENT, cv2.FILLED)
+                
+                length = math.hypot(x2 - x1, y2 - y1)
+                
+                vol = np.interp(length, [30, 250], [minVol, maxVol])
+                volBar = np.interp(length, [30, 250], [400, 150])
+                volPer = np.interp(length, [30, 250], [0, 100])
+                
+                if audio_volume:
+                    try:
+                        audio_volume.SetMasterVolumeLevel(vol, None)
+                    except Exception as e:
+                        pass
+                
+                if length < 30:
+                    cv2.circle(img, (cx, cy), 8, (0, 255, 0), cv2.FILLED)
+                
+                draw_transparent_rect(img, 50, 150, 85, 400, COLOR_BG, 0.7)
+                cv2.rectangle(img, (50, int(volBar)), (85, 400), COLOR_ACCENT, cv2.FILLED)
+                cv2.putText(img, f'{int(volPer)} %', (40, 430), cv2.FONT_HERSHEY_SIMPLEX, 1, COLOR_PRIMARY, 2, cv2.LINE_AA)
+                
+            if hands_are_clear:
+                state = STATE_MENU
                 timer_start = 0
 
         # --- Render the UI Text ---
